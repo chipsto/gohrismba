@@ -1,0 +1,624 @@
+{
+  "info": {
+    "name": "MBA HRIS API (v1)",
+    "description": "Koleksi seluruh endpoint `/api/v1` backend MBA HRIS (Go/Gin).\n\n## Cara pakai\n1. Jalankan API: `go run ./cmd/api` (default `http://127.0.0.1:8080`).\n2. Jalankan **Auth → POST /auth/login**; collection variable `access_token` & `refresh_token` otomatis terisi dari response (test script).\n3. Endpoint lain otomatis memakai header `Authorization: Bearer {{access_token}}` (auth level collection) dan `{{base_url}}`.\n4. Endpoint publik (login/refresh/forgot/reset/health) memakai `noauth`.\n\nContoh response LENGKAP untuk setiap endpoint ada di `swagger.yaml` (dapat diimpor: Import → File → `swagger.yaml`).\n\nEnvelope: sukses `{ status, message, data, meta? }`; error `{ status, message, errors, error_code }`.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{access_token}}", "type": "string" }
+    ]
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://127.0.0.1:8080/api/v1", "type": "string" },
+    { "key": "username", "value": "staff.infra", "type": "string" },
+    { "key": "email", "value": "staff.infra@mbahris.test", "type": "string" },
+    { "key": "password", "value": "rahasia123", "type": "string" },
+    { "key": "access_token", "value": "", "type": "string" },
+    { "key": "refresh_token", "value": "", "type": "string" },
+    { "key": "webhook_secret", "value": "dev-webhook-secret-123", "type": "string" },
+    { "key": "notification_id", "value": "1", "type": "string" },
+    { "key": "fcm_token", "value": "fcm-registration-token", "type": "string" },
+    { "key": "leave_id", "value": "19", "type": "string" },
+    { "key": "leave_type_id", "value": "1", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "GET /health",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('envelope sukses', () => pm.expect(b.status).to.eql('success'));",
+                  "pm.test('database up', () => pm.expect(b.data.database.status).to.eql('up'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/health",
+              "host": ["{{base_url}}"],
+              "path": ["health"]
+            },
+            "description": "Cek status server & koneksi database (publik)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "POST /auth/login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "if (b.data && b.data.access_token) { pm.collectionVariables.set('access_token', b.data.access_token); }",
+                  "if (b.data && b.data.refresh_token) { pm.collectionVariables.set('refresh_token', b.data.refresh_token); }",
+                  "pm.test('access_token tersimpan', () => pm.expect(pm.collectionVariables.get('access_token')).to.be.a('string').and.to.have.length.above(20));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"device_name\": \"Postman\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/auth/login",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "login"]
+            },
+            "description": "Login dan simpan token ke collection variables.\n\nRespons: `{access_token, refresh_token, token_type, expires_in, user}`.\nKode error: 401 UNAUTHENTICATED (kredensial salah), 403 ACCOUNT_INACTIVE, 422 VALIDATION_ERROR."
+          }
+        },
+        {
+          "name": "POST /auth/refresh",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "if (b.data && b.data.access_token) { pm.collectionVariables.set('access_token', b.data.access_token); }",
+                  "if (b.data && b.data.refresh_token) { pm.collectionVariables.set('refresh_token', b.data.refresh_token); }",
+                  "pm.test('token dirotasi', () => pm.expect(b.data.access_token).to.be.a('string'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh_token\": \"{{refresh_token}}\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/auth/refresh",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "refresh"]
+            },
+            "description": "Rotasi token: refresh token lama langsung dicabut.\n\nKode error: 401 UNAUTHENTICATED (token tidak valid / sudah dicabut / kadaluarsa)."
+          }
+        },
+        {
+          "name": "GET /auth/me",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const u = pm.response.json().data.user;",
+                  "pm.test('user punya roles', () => pm.expect(u.roles).to.be.an('array'));",
+                  "pm.test('permissions berupa array', () => pm.expect(u.permissions).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/auth/me",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "me"]
+            },
+            "description": "Profil user yang sedang login (butuh Bearer).\n\nField penting: `roles[]` (RBAC di klien), `division`, `sub_division`.\nKode error: 401 UNAUTHENTICATED, 404 NOT_FOUND."
+          }
+        },
+        {
+          "name": "POST /auth/logout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('refresh_token', '');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh_token\": \"{{refresh_token}}\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/auth/logout",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "logout"]
+            },
+            "description": "Cabut refresh token (idempoten: body kosong pun tetap 200).\n\nKode error: 401 UNAUTHENTICATED."
+          }
+        },
+        {
+          "name": "PUT /auth/password",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 atau 422', () => pm.expect([200, 422]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"current_password\": \"{{password}}\",\n  \"password\": \"PasswordBaru123\",\n  \"password_confirmation\": \"PasswordBaru123\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/auth/password",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "password"]
+            },
+            "description": "Ganti password sendiri.\n\nKode error: 422 VALIDATION_ERROR dengan key `current_password` (password lama salah) atau `password` (min 8 / konfirmasi tidak cocok)."
+          }
+        },
+        {
+          "name": "POST /auth/forgot-password",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{email}}\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/auth/forgot-password",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "forgot-password"]
+            },
+            "description": "Minta tautan reset password. Selalu 200 untuk email apa pun (anti-enumerasi).\n\nKode error: 429 TOO_MANY_REQUESTS bila diminta lagi dalam 60 detik."
+          }
+        },
+        {
+          "name": "POST /auth/reset-password",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"ISI_TOKEN_DARI_EMAIL\",\n  \"email\": \"{{email}}\",\n  \"password\": \"PasswordBaru123\",\n  \"password_confirmation\": \"PasswordBaru123\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/auth/reset-password",
+              "host": ["{{base_url}}"],
+              "path": ["auth", "reset-password"]
+            },
+            "description": "Setel password baru memakai token reset (berlaku 60 menit, sekali pakai).\n\nKode error: 422 VALIDATION_ERROR dengan key `email` berisi pesan token tidak valid/kadaluarsa."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Leaves",
+      "item": [
+        {
+          "name": "GET /leaves/types",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('data array', () => pm.expect(pm.response.json().data).to.be.an('array'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves/types",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "types"]
+            },
+            "description": "Daftar jenis cuti AKTIF: `id`, `name`, `code`, `max_days_per_request`, `requires_attachment`.\n\nKode error: 401 UNAUTHENTICATED."
+          }
+        },
+        {
+          "name": "GET /leaves/balance",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('ada remaining_quota', () => pm.expect(pm.response.json().data).to.have.property('remaining_quota'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves/balance?year=2026",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "balance"],
+              "query": [
+                { "key": "year", "value": "2026", "description": "Kosongkan untuk tahun berjalan." }
+              ]
+            },
+            "description": "Kuota cuti user (baris dibuat otomatis dengan kuota default 12 hari bila belum ada).\n\nKode error: 401 UNAUTHENTICATED."
+          }
+        },
+        {
+          "name": "GET /leaves/colleagues",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves/colleagues",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "colleagues"]
+            },
+            "description": "Rekan kerja aktif (satu sub divisi, atau satu divisi bila sub divisi kosong) untuk opsi pengganti tugas.\n\nKode error: 401 UNAUTHENTICATED."
+          }
+        },
+        {
+          "name": "GET /leaves  (riwayat sendiri)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test('data array', () => pm.expect(b.data).to.be.an('array'));",
+                  "pm.test('meta lengkap', () => pm.expect(b.meta).to.have.all.keys('page', 'per_page', 'total', 'last_page'));",
+                  "if (b.data.length > 0) { pm.collectionVariables.set('leave_id', String(b.data[0].id)); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves?page=1&per_page=10",
+              "host": ["{{base_url}}"],
+              "path": ["leaves"],
+              "query": [
+                { "key": "status", "value": "PENDING", "description": "PENDING|APPROVED|REJECTED|CANCELLED (case-insensitive)", "disabled": true },
+                { "key": "year", "value": "2026", "disabled": true },
+                { "key": "page", "value": "1" },
+                { "key": "per_page", "value": "10" }
+              ]
+            },
+            "description": "Riwayat pengajuan cuti milik user yang login + `meta` pagination.\n\nKode error: 401 UNAUTHENTICATED."
+          }
+        },
+        {
+          "name": "POST /leaves  (multipart)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "const b = pm.response.json();",
+                  "pm.test('envelope sukses', () => pm.expect(b.status).to.eql('success'));",
+                  "if (b.data && b.data.id) { pm.collectionVariables.set('leave_id', String(b.data.id)); }",
+                  "// 422 = aturan bisnis dilanggar (periode/kuota/lampiran) -> baca error_code",
+                  "if (pm.response.code === 422) { console.log('error_code=' + b.error_code, JSON.stringify(b.errors)); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "leave_type_id", "value": "{{leave_type_id}}", "type": "text", "description": "ID jenis cuti aktif." },
+                { "key": "start_date", "value": "2026-12-07", "type": "text", "description": "YYYY-MM-DD, tidak boleh sebelum hari ini." },
+                { "key": "end_date", "value": "2026-12-09", "type": "text", "description": "YYYY-MM-DD, >= start_date." },
+                { "key": "reason", "value": "Acara keluarga di luar kota.", "type": "text", "description": "5..1000 karakter." },
+                { "key": "delegate_to_user_id", "value": "", "type": "text", "description": "Opsional (ID rekan dari /leaves/colleagues).", "disabled": true },
+                { "key": "attachment", "type": "file", "src": "", "description": "Opsional kecuali requires_attachment=true. pdf/jpg/jpeg/png, maks 2048 KB.", "disabled": true }
+              ]
+            },
+            "url": {
+              "raw": "{{base_url}}/leaves",
+              "host": ["{{base_url}}"],
+              "path": ["leaves"]
+            },
+            "description": "Kirim pengajuan cuti baru (multipart/form-data).\n\nCatatan Android: JANGAN set header Content-Type manual; biarkan OkHttp/Retrofit menuliskan boundary. Header `Authorization` tetap dikirim.\n\nKode error: 422 VALIDATION_ERROR (per-field), 422 INSUFFICIENT_LEAVE_BALANCE, 422 LEAVE_PERIOD_INVALID, 422 APPROVAL_CHAIN_UNAVAILABLE, 401 UNAUTHENTICATED."
+          }
+        },
+        {
+          "name": "GET /leaves/{id}",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "const d = pm.response.json().data;",
+                  "pm.test('punya progress', () => pm.expect(d.progress).to.have.all.keys('current_step', 'total_steps'));",
+                  "pm.test('can_decide boolean', () => pm.expect(d.can_decide).to.be.a('boolean'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves/{{leave_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "{{leave_id}}"]
+            },
+            "description": "Detail pengajuan. `review_context` (sisa kuota pemohon + `team_conflicts`) hanya terisi bila pengajuan sedang menunggu keputusan Anda.\n\nKode error: 401 UNAUTHENTICATED, 403 FORBIDDEN (bukan pemohon/approver), 404 NOT_FOUND."
+          }
+        },
+        {
+          "name": "GET /leaves/approvals  (approver)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 atau 403', () => pm.expect([200, 403]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves/approvals?page=1&per_page=10",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "approvals"],
+              "query": [
+                { "key": "status", "value": "", "description": "Kosong/PENDING = menunggu keputusan saya; APPROVED/REJECTED = riwayat keputusan saya.", "disabled": true },
+                { "key": "search", "value": "Staff", "description": "Cari nama pemohon.", "disabled": true },
+                { "key": "page", "value": "1" },
+                { "key": "per_page", "value": "10" }
+              ]
+            },
+            "description": "Daftar pengajuan untuk atasan (role `manager`, `general-manager`, `general-manager-hc`, `direktur`, `admin`, `super-admin`).\n\nKode error: 401 UNAUTHENTICATED, 403 FORBIDDEN (role tidak memenuhi)."
+          }
+        },
+        {
+          "name": "PATCH /leaves/{id}/decide  (approver)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200/403/409/422', () => pm.expect([200, 403, 409, 422]).to.include(pm.response.code));",
+                  "const b = pm.response.json();",
+                  "if (pm.response.code === 200) {",
+                  "  const d = b.data;",
+                  "  pm.test('status pengajuan valid', () => pm.expect(['PENDING','APPROVED','REJECTED']).to.include(d.status.value));",
+                  "  console.log('message=' + b.message + ' step=' + d.progress.current_step + '/' + d.progress.total_steps);",
+                  "} else {",
+                  "  console.log('error_code=' + b.error_code + ' errors=' + JSON.stringify(b.errors));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"APPROVED\",\n  \"notes\": \"Disetujui, pastikan tugas dialihkan.\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/leaves/{{leave_id}}/decide",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "{{leave_id}}", "decide"]
+            },
+            "description": "Putuskan pengajuan (hanya `current_approver_id`). `status` boleh huruf kecil; `action` adalah alias `status`. REJECTED wajib `notes` >= 5 karakter.\n\nKode error: 403 UNAUTHORIZED_LEAVE_APPROVAL (bukan approver tahap ini), 403 FORBIDDEN (role tidak memenuhi), 409 LEAVE_ALREADY_DECIDED, 422 VALIDATION_ERROR, 422 INSUFFICIENT_LEAVE_BALANCE (tahap akhir), 404 NOT_FOUND."
+          }
+        },
+        {
+          "name": "GET /leaves/all  (admin)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 atau 403', () => pm.expect([200, 403]).to.include(pm.response.code));",
+                  "if (pm.response.code === 200) {",
+                  "  const b = pm.response.json();",
+                  "  pm.test('meta lengkap', () => pm.expect(b.meta).to.have.all.keys('page', 'per_page', 'total', 'last_page'));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/leaves/all?page=1&per_page=10",
+              "host": ["{{base_url}}"],
+              "path": ["leaves", "all"],
+              "query": [
+                { "key": "search", "value": "Staff", "description": "Cari nama ATAU email pemohon.", "disabled": true },
+                { "key": "status", "value": "PENDING", "disabled": true },
+                { "key": "division", "value": "3", "description": "ID divisi pemohon.", "disabled": true },
+                { "key": "leave_type", "value": "1", "disabled": true },
+                { "key": "year", "value": "2026", "description": "Default tahun berjalan.", "disabled": true },
+                { "key": "from", "value": "2026-12-01", "description": "end_date >= from.", "disabled": true },
+                { "key": "to", "value": "2026-12-31", "description": "start_date <= to.", "disabled": true },
+                { "key": "page", "value": "1" },
+                { "key": "per_page", "value": "10" }
+              ]
+            },
+            "description": "Rekap cuti seluruh karyawan (hanya role `super-admin` & `admin`).\n\nKode error: 401 UNAUTHENTICATED, 403 FORBIDDEN."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Notifications",
+      "item": [
+        {
+          "name": "POST /internal/notifications (webhook dari Laravel)",
+          "event": [ { "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('status 200', () => pm.response.to.have.status(200));",
+            "const b = pm.response.json();",
+            "if (b.data && b.data.id) { pm.collectionVariables.set('notification_id', String(b.data.id)); }"
+          ] } } ],
+          "request": {
+            "auth": { "type": "bearer", "bearer": [ { "key": "token", "value": "{{webhook_secret}}", "type": "string" } ] },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "leave:9:APPROVED:1700000000" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"event_id\": \"leave:9:APPROVED:1700000000\",\n  \"event\": \"leave.approved\",\n  \"reference\": { \"type\": \"leave_request\", \"id\": 9 },\n  \"recipient\": { \"user_id\": 1, \"username\": \"superadmin\" },\n  \"title\": \"Pengajuan Cuti Disetujui\",\n  \"body\": \"Pengajuan cuti 12 Jan 2026 - 13 Jan 2026 telah disetujui penuh.\",\n  \"data\": { \"leave_request_id\": 9, \"status\": \"APPROVED\", \"deep_link\": \"mbahris://leave/9\" }\n}" },
+            "url": { "raw": "{{base_url}}/internal/notifications", "host": ["{{base_url}}"], "path": ["internal", "notifications"] },
+            "description": "Simulasi Laravel memanggil penerima notifikasi. Authorization: Bearer {{webhook_secret}} (LARAVEL_WEBHOOK_SECRET); idempotent via event_id/Idempotency-Key."
+          }
+        },
+        {
+          "name": "GET /notifications",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/notifications?status=all&page=1&per_page=10", "host": ["{{base_url}}"], "path": ["notifications"], "query": [ { "key": "status", "value": "all" }, { "key": "page", "value": "1" }, { "key": "per_page", "value": "10" } ] },
+            "description": "Riwayat notifikasi milik user (Bearer {{access_token}}) + meta."
+          }
+        },
+        {
+          "name": "GET /notifications/unread-count",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/notifications/unread-count", "host": ["{{base_url}}"], "path": ["notifications", "unread-count"] },
+            "description": "Jumlah notifikasi belum dibaca milik user."
+          }
+        },
+        {
+          "name": "POST /notifications/read-all",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": { "raw": "{{base_url}}/notifications/read-all", "host": ["{{base_url}}"], "path": ["notifications", "read-all"] },
+            "description": "Tandai semua notifikasi user sudah dibaca."
+          }
+        },
+        {
+          "name": "PATCH /notifications/:id/read",
+          "request": {
+            "method": "PATCH",
+            "header": [],
+            "url": { "raw": "{{base_url}}/notifications/{{notification_id}}/read", "host": ["{{base_url}}"], "path": ["notifications", "{{notification_id}}", "read"] },
+            "description": "Tandai satu notifikasi sudah dibaca."
+          }
+        },
+        {
+          "name": "POST /device-tokens",
+          "request": {
+            "method": "POST",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": { "mode": "raw", "raw": "{\n  \"token\": \"{{fcm_token}}\",\n  \"platform\": \"android\"\n}" },
+            "url": { "raw": "{{base_url}}/device-tokens", "host": ["{{base_url}}"], "path": ["device-tokens"] },
+            "description": "Daftarkan/segarkan FCM device token milik user."
+          }
+        },
+        {
+          "name": "DELETE /device-tokens",
+          "request": {
+            "method": "DELETE",
+            "header": [ { "key": "Content-Type", "value": "application/json" } ],
+            "body": { "mode": "raw", "raw": "{\n  \"token\": \"{{fcm_token}}\"\n}" },
+            "url": { "raw": "{{base_url}}/device-tokens", "host": ["{{base_url}}"], "path": ["device-tokens"] },
+            "description": "Hapus FCM device token (mis. saat logout)."
+          }
+        }
+      ]
+    }
+  ]
+}
+
+
+
+

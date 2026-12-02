@@ -1,0 +1,2572 @@
+openapi: 3.0.3
+
+info:
+  title: MBA HRIS API
+  version: 1.0.0
+  description: |
+    REST API JSON untuk aplikasi Android **MBA HRIS** (backend Go/Gin) yang
+    memakai database existing milik aplikasi Laravel (`mba_hris`) tanpa
+    mengubah skema apa pun.
+
+    ## Konvensi umum
+    - Seluruh response memakai **envelope** seragam:
+      sukses `{ "status", "message", "data", "meta"? }`,
+      error `{ "status", "message", "errors", "error_code" }`.
+    - Autentikasi memakai **JWT Bearer**: `Authorization: Bearer <access_token>`.
+    - Tanggal: `YYYY-MM-DD` (mis. `2026-12-07`).
+    - Waktu: ISO-8601 dengan offset (mis. `2026-11-30T14:05:55+07:00`).
+    - Status pengajuan cuti selalu UPPERCASE: `PENDING`, `APPROVED`, `REJECTED`,
+      `CANCELLED`.
+    - Pagination memakai query `page` & `per_page` dan mengembalikan `meta`
+      (`page`, `per_page`, `total`, `last_page`).
+
+    Dokumen pendamping: `ANDROID_INTEGRATION_GUIDE.md`, `API_BLUEPRINT_GO.md`,
+    `README.md`.
+  contact:
+    name: MBA HRIS API Team
+
+servers:
+  - url: http://127.0.0.1:8080/api/v1
+    description: Lokal (XAMPP, default)
+  - url: https://api.example.com/api/v1
+    description: Produksi (sesuaikan dengan deployment Anda)
+
+tags:
+  - name: Health
+    description: Status server & koneksi database (publik)
+  - name: Auth
+    description: Login, refresh token, profil, logout, dan password
+  - name: Leaves
+    description: Pengajuan cuti, persetujuan atasan, dan rekap (wajib Bearer)
+  - name: Notifications
+    description: >
+      Penerima webhook notifikasi dari Laravel (secret internal) serta endpoint
+      in-app untuk Android (riwayat, tandai dibaca, device token FCM)
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Cek kesehatan server & koneksi database
+      description: >
+        Mengembalikan 200 bila server dan database sehat, atau 503 bila koneksi
+        database bermasalah (payload tetap berisi detail status database).
+      security: []
+      responses:
+        '200':
+          description: Server & database sehat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthEnvelope'
+              example:
+                status: success
+                message: Server dan database dalam kondisi sehat.
+                data:
+                  app: MBA HRIS API
+                  version: 1.0.0
+                  environment: local
+                  server_status: up
+                  go_version: go1.27.4
+                  database:
+                    driver: mysql
+                    status: up
+                  uptime_seconds: 3
+                  time: '2026-11-30T13:52:01+07:00'
+        '503':
+          description: Database tidak tersedia
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Koneksi database tidak tersedia.
+                errors: null
+                error_code: SERVICE_UNAVAILABLE
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login (username + password)
+      description: >
+        Memvalidasi kredensial dengan bcrypt (kompatibel hash Laravel `$2y$`
+        maupun `$2a$`), memeriksa `is_active`, memperbarui `last_login_at`,
+        lalu menerbitkan access token (30 menit) dan refresh token (14 hari).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              username: staff.infra
+              password: rahasia123
+              device_name: Pixel 8 - Android 15
+      responses:
+        '200':
+          description: Login berhasil
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginEnvelope'
+              example:
+                status: success
+                message: Login berhasil.
+                data:
+                  access_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.access...
+                  refresh_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.refresh...
+                  token_type: Bearer
+                  expires_in: 1800
+                  user:
+                    id: 38
+                    name: Go E2E Test
+                    email: go.e2e@example.com
+                    position: null
+                    phone: null
+                    is_active: true
+                    last_login_at: '2026-11-30T14:05:55+07:00'
+                    roles: [staff]
+                    permissions: []
+                    division: null
+                    sub_division: null
+                    created_at: '2026-11-30T14:05:39+07:00'
+        '401':
+          description: Kredensial salah (email tidak dikenal / password salah)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Email atau password salah.
+                errors: null
+                error_code: UNAUTHENTICATED
+        '403':
+          description: Akun tidak aktif
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Akun Anda tidak aktif. Silakan hubungi administrator.
+                errors: null
+                error_code: ACCOUNT_INACTIVE
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Perbarui access token (rotasi refresh token)
+      description: >
+        Memverifikasi refresh token, menerbitkan pasangan access + refresh token
+        baru, dan **mencabut** refresh token lama (rotation) sehingga token lama
+        tidak dapat dipakai ulang.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+            example:
+              refresh_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.refresh...
+      responses:
+        '200':
+          description: Token berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshEnvelope'
+              example:
+                status: success
+                message: Token berhasil diperbarui.
+                data:
+                  access_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.new-access...
+                  refresh_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.new-refresh...
+                  token_type: Bearer
+                  expires_in: 1799
+        '401':
+          description: Refresh token tidak valid / sudah dicabut / kadaluarsa
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Refresh token tidak valid atau telah kadaluarsa.
+                errors: null
+                error_code: UNAUTHENTICATED
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Minta tautan reset password
+      description: >
+        Membuat token reset (acak, di-hash bcrypt) pada tabel
+        `password_reset_tokens`, berlaku 60 menit. Untuk email yang tidak
+        terdaftar tetap dibalas 200 (anti-enumerasi). Permintaan berikutnya
+        dalam 60 detik ditolak dengan 429. **Pengiriman email belum dilakukan**
+        oleh API (lihat `ANDROID_INTEGRATION_GUIDE.md`).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForgotPasswordRequest'
+            example:
+              email: staff.infra@mbahris.test
+      responses:
+        '200':
+          description: Permintaan diterima (pesan selalu seragam)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+              example:
+                status: success
+                message: Tautan reset password telah dikirim ke email Anda.
+                data: null
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          description: Permintaan terlalu sering (throttle 60 detik)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Terlalu banyak permintaan reset password. Silakan coba lagi nanti.
+                errors: null
+                error_code: TOO_MANY_REQUESTS
+
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Setel password baru dengan token reset
+      description: >
+        Memverifikasi token reset (bcrypt + masa berlaku 60 menit), menyimpan
+        password baru, mengisi `remember_token`, dan menghapus token (sekali
+        pakai).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+            example:
+              email: staff.infra@mbahris.test
+              token: 9f2c1d7ab34e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8
+              password: PasswordBaru123
+              password_confirmation: PasswordBaru123
+      responses:
+        '200':
+          description: Password berhasil direset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+              example:
+                status: success
+                message: Password Anda berhasil direset.
+                data: null
+        '422':
+          description: Validasi gagal atau token tidak valid/kadaluarsa
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                field:
+                  summary: Validasi per-field
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      email: [email harus berupa alamat email yang valid.]
+                      password: [password minimal 8 karakter.]
+                      token: [token wajib diisi.]
+                    error_code: VALIDATION_ERROR
+                token:
+                  summary: Token salah / kadaluarsa
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      email: [Token reset password tidak valid atau telah kadaluarsa.]
+                    error_code: VALIDATION_ERROR
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Logout (cabut refresh token)
+      description: >
+        Mencabut refresh token yang diberikan. Bersifat idempoten: body kosong
+        atau token tidak valid tetap dibalas 200. Access token yang sudah
+        diterbitkan tetap berlaku hingga kadaluarsa (stateless).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoutRequest'
+            example:
+              refresh_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.refresh...
+      responses:
+        '200':
+          description: Logout berhasil
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+              example:
+                status: success
+                message: Logout berhasil.
+                data: null
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Profil user yang sedang login
+      description: Mengembalikan data user beserta peran dan relasi organisasinya.
+      responses:
+        '200':
+          description: Data user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  user:
+                    id: 9
+                    name: Staff Infrastruktur
+                    email: staff.infra@mbahris.test
+                    position: Network Engineer
+                    phone: '08123456789'
+                    is_active: true
+                    last_login_at: '2026-11-30T15:10:02+07:00'
+                    roles: [staff]
+                    permissions: []
+                    division:
+                      id: 3
+                      name: Information Technology
+                      code: IT
+                    sub_division:
+                      id: 6
+                      division_id: 3
+                      name: Infrastruktur & Network
+                      code: IT-INF
+                    created_at: '2026-11-27T15:49:08+07:00'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /auth/password:
+    put:
+      tags: [Auth]
+      summary: Ganti password sendiri
+      description: >
+        Memverifikasi `current_password` (bcrypt), lalu menyimpan password baru
+        (minimal 8 karakter dan harus sama dengan `password_confirmation`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+            example:
+              current_password: rahasia123
+              password: PasswordBaru123
+              password_confirmation: PasswordBaru123
+      responses:
+        '200':
+          description: Password berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEnvelope'
+              example:
+                status: success
+                message: Password berhasil diperbarui.
+                data: null
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Validasi gagal / current_password salah
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                current_password:
+                  summary: current_password salah
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      current_password: [Password yang diberikan tidak sesuai.]
+                    error_code: VALIDATION_ERROR
+                password:
+                  summary: Password terlalu pendek / konfirmasi tidak cocok
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      password: [password minimal 8 karakter.]
+                    error_code: VALIDATION_ERROR
+
+  /leaves/types:
+    get:
+      tags: [Leaves]
+      summary: Daftar jenis cuti aktif
+      responses:
+        '200':
+          description: Daftar jenis cuti (diurutkan nama)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveTypeListEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  - id: 1
+                    name: Cuti Tahunan
+                    code: ANNUAL
+                    description: Cuti tahunan berbayar.
+                    max_days_per_request: 12
+                    requires_attachment: false
+                  - id: 2
+                    name: Cuti Sakit
+                    code: SICK
+                    description: Cuti sakit, wajib melampirkan surat keterangan dokter.
+                    max_days_per_request: 30
+                    requires_attachment: true
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /leaves/balance:
+    get:
+      tags: [Leaves]
+      summary: Kuota cuti user (dibuat otomatis bila belum ada)
+      parameters:
+        - name: year
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 2026
+          description: Tahun kuota. Bila kosong memakai tahun berjalan.
+      responses:
+        '200':
+          description: Kuota cuti
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveBalanceEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  year: 2026
+                  total_quota: 12
+                  used_quota: 3
+                  remaining_quota: 9
+                  usage_percentage: 25
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /leaves/colleagues:
+    get:
+      tags: [Leaves]
+      summary: Rekan kerja (opsi pengganti tugas)
+      description: >
+        Satu sub divisi bila user memiliki sub divisi; bila tidak, satu divisi.
+      responses:
+        '200':
+          description: Daftar rekan kerja aktif (diurutkan nama)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ColleagueListEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  - id: 10
+                    name: Staff Jaringan
+                    position: Network Engineer
+                  - id: 9
+                    name: Staff Infrastruktur
+                    position: Network Engineer
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /leaves:
+    get:
+      tags: [Leaves]
+      summary: Riwayat pengajuan cuti milik sendiri
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [PENDING, APPROVED, REJECTED, CANCELLED]
+            example: APPROVED
+          description: >
+            Filter status (case-insensitive). Nilai yang tidak dikenal diabaikan
+            (tanpa filter).
+        - name: year
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 2026
+          description: Filter tahun berdasarkan `start_date`.
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Daftar pengajuan milik user + `meta` pagination
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequestListEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  - id: 19
+                    status:
+                      value: PENDING
+                      label: Menunggu Persetujuan
+                    requester:
+                      id: 9
+                      name: Staff Infrastruktur
+                      email: staff.infra@mbahris.test
+                      position: Network Engineer
+                      placement: Information Technology › Infrastruktur & Network
+                    leave_type:
+                      id: 1
+                      name: Cuti Tahunan
+                      code: ANNUAL
+                    start_date: '2026-12-07'
+                    end_date: '2026-12-09'
+                    period_label: 7 Des 2026 – 9 Des 2026
+                    total_days: 3
+                    reason: Acara keluarga di luar kota.
+                    attachment_url: null
+                    delegate_to: null
+                    current_approver:
+                      id: 6
+                      name: Manager Infrastruktur
+                      position: null
+                    progress:
+                      current_step: 1
+                      total_steps: 3
+                    histories:
+                      - id: 50
+                        status:
+                          value: SUBMITTED
+                          label: Diajukan
+                        notes: Pengajuan cuti dikirim oleh pemohon.
+                        actor:
+                          id: 9
+                          name: Staff Infrastruktur
+                        action_at: '2026-11-30T15:18:41+07:00'
+                    decided_at: null
+                    submitted_at: '2026-11-30T15:18:41+07:00'
+                    can_decide: false
+                meta:
+                  page: 1
+                  per_page: 10
+                  total: 2
+                  last_page: 1
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    post:
+      tags: [Leaves]
+      summary: Kirim pengajuan cuti baru (multipart/form-data)
+      description: |
+        Menyimpan pengajuan cuti baru berstatus `PENDING` dengan
+        `current_approver_id` = atasan langsung, lalu mencatat riwayat
+        `SUBMITTED` dalam satu transaksi.
+
+        **Validasi:** `leave_type_id` harus jenis cuti aktif; `start_date` tidak
+        boleh sebelum hari ini; `end_date >= start_date`; `reason` 5..1000
+        karakter; rentang harus memuat hari kerja (Sabtu/Minggu dikecualikan);
+        tidak tumpang tindih dengan pengajuan aktif; tidak melebihi
+        `max_days_per_request`; lampiran wajib bila `requires_attachment`; sisa
+        kuota harus mencukupi.
+
+        **Lampiran** dikirim pada bagian multipart bernama `attachment`
+        (pdf/jpg/jpeg/png, maksimal 2048 KB).
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SubmitLeaveRequest'
+      responses:
+        '201':
+          description: Pengajuan berhasil dikirim
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequestEnvelope'
+              example:
+                status: success
+                message: >-
+                  Pengajuan cuti berhasil dikirim dan menunggu persetujuan
+                  Manager Infrastruktur.
+                data:
+                  id: 20
+                  status:
+                    value: PENDING
+                    label: Menunggu Persetujuan
+                  requester:
+                    id: 9
+                    name: Staff Infrastruktur
+                    email: staff.infra@mbahris.test
+                    position: Network Engineer
+                    placement: Information Technology › Infrastruktur & Network
+                  leave_type:
+                    id: 1
+                    name: Cuti Tahunan
+                    code: ANNUAL
+                  start_date: '2026-12-10'
+                  end_date: '2026-12-11'
+                  period_label: 10 Des 2026 – 11 Des 2026
+                  total_days: 2
+                  reason: Acara keluarga di luar kota.
+                  attachment_url: null
+                  delegate_to:
+                    id: 10
+                    name: Staff Jaringan
+                    position: Network Engineer
+                  current_approver:
+                    id: 6
+                    name: Manager Infrastruktur
+                    position: null
+                  progress:
+                    current_step: 1
+                    total_steps: 3
+                  histories:
+                    - id: 52
+                      status:
+                        value: SUBMITTED
+                        label: Diajukan
+                      notes: Pengajuan cuti dikirim oleh pemohon.
+                      actor:
+                        id: 9
+                        name: Staff Infrastruktur
+                      action_at: '2026-11-30T15:40:12+07:00'
+                  decided_at: null
+                  submitted_at: '2026-11-30T15:40:12+07:00'
+                  can_decide: false
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '422':
+          description: Validasi field atau aturan bisnis (periode/kuota/lampiran/rantai) dilanggar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                field:
+                  summary: Validasi field
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      leave_type_id: [leave_type_id wajib diisi.]
+                      start_date: [start_date wajib diisi.]
+                      reason: [reason minimal 5 karakter.]
+                    error_code: VALIDATION_ERROR
+                kuota:
+                  summary: Kuota tidak mencukupi
+                  value:
+                    status: error
+                    message: >-
+                      Sisa kuota cuti Staff Infrastruktur tidak mencukupi:
+                      tersisa 1 hari, sedangkan pengajuan 3 hari.
+                    errors: null
+                    error_code: INSUFFICIENT_LEAVE_BALANCE
+                periode:
+                  summary: Tumpang tindih dengan pengajuan aktif
+                  value:
+                    status: error
+                    message: Anda masih memiliki pengajuan cuti aktif pada rentang tanggal tersebut.
+                    errors: null
+                    error_code: LEAVE_PERIOD_INVALID
+                lampiran:
+                  summary: Lampiran wajib untuk jenis cuti ini
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      attachment: [Jenis cuti Cuti Sakit wajib melampirkan dokumen pendukung.]
+                    error_code: VALIDATION_ERROR
+                rantai:
+                  summary: Belum ada atasan yang bisa menyetujui
+                  value:
+                    status: error
+                    message: >-
+                      Belum ada atasan yang dapat menyetujui pengajuan Anda.
+                      Hubungi Admin HRIS untuk melengkapi struktur organisasi.
+                    errors: null
+                    error_code: APPROVAL_CHAIN_UNAVAILABLE
+
+  /leaves/{id}:
+    get:
+      tags: [Leaves]
+      summary: Detail pengajuan (termasuk konteks review untuk atasan)
+      description: >
+        Boleh diakses oleh pemohon, approver pada rantai pengajuan, atasan yang
+        sedang menunggu keputusan, atau Super Admin/Admin. `review_context`
+        diisi hanya bila pengajuan sedang menunggu keputusan Anda.
+      parameters:
+        - $ref: '#/components/parameters/LeaveId'
+      responses:
+        '200':
+          description: Detail pengajuan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveDetailEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  id: 19
+                  status:
+                    value: PENDING
+                    label: Menunggu Persetujuan
+                  requester:
+                    id: 9
+                    name: Staff Infrastruktur
+                    email: staff.infra@mbahris.test
+                    position: Network Engineer
+                    placement: Information Technology › Infrastruktur & Network
+                  leave_type:
+                    id: 1
+                    name: Cuti Tahunan
+                    code: ANNUAL
+                  start_date: '2026-12-07'
+                  end_date: '2026-12-09'
+                  period_label: 7 Des 2026 – 9 Des 2026
+                  total_days: 3
+                  reason: Acara keluarga di luar kota.
+                  attachment_url: null
+                  delegate_to: null
+                  current_approver:
+                    id: 6
+                    name: Manager Infrastruktur
+                    position: null
+                  progress:
+                    current_step: 1
+                    total_steps: 3
+                  histories:
+                    - id: 50
+                      status:
+                        value: SUBMITTED
+                        label: Diajukan
+                      notes: Pengajuan cuti dikirim oleh pemohon.
+                      actor:
+                        id: 9
+                        name: Staff Infrastruktur
+                      action_at: '2026-11-30T15:18:41+07:00'
+                  decided_at: null
+                  submitted_at: '2026-11-30T15:18:41+07:00'
+                  can_decide: true
+                  review_context:
+                    requester_balance:
+                      year: 2026
+                      total_quota: 12
+                      used_quota: 0
+                      remaining_quota: 12
+                      usage_percentage: 0
+                    team_conflicts:
+                      - id: 15
+                        employee: Staff Jaringan
+                        position: Network Engineer
+                        leave_type: Cuti Tahunan
+                        period_label: 7 Des 2026 – 8 Des 2026
+                        total_days: 2
+                        status: APPROVED
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: Tidak berwenang melihat pengajuan ini
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Anda tidak berwenang melihat pengajuan cuti ini.
+                errors: null
+                error_code: FORBIDDEN
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /leaves/approvals:
+    get:
+      tags: [Leaves]
+      summary: Pengajuan yang menunggu keputusan saya (atau sudah saya putuskan)
+      description: >
+        Hanya untuk approver (`manager`, `general-manager`, `general-manager-hc`,
+        `direktur`) dan admin (`super-admin`, `admin`). Bila `status` kosong atau
+        `PENDING` → daftar pengajuan yang **menunggu keputusan saya**; bila
+        `status` diisi status final → daftar pengajuan yang **pernah saya
+        putuskan**. Diurutkan `start_date` menaik.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [PENDING, APPROVED, REJECTED, CANCELLED]
+            example: PENDING
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+            example: Staff
+          description: Cari berdasarkan nama pemohon.
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Daftar pengajuan + `meta` pagination
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequestListEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  - id: 19
+                    status:
+                      value: PENDING
+                      label: Menunggu Persetujuan
+                    requester:
+                      id: 9
+                      name: Staff Infrastruktur
+                      email: staff.infra@mbahris.test
+                      position: Network Engineer
+                      placement: Information Technology › Infrastruktur & Network
+                    leave_type:
+                      id: 1
+                      name: Cuti Tahunan
+                      code: ANNUAL
+                    start_date: '2026-12-07'
+                    end_date: '2026-12-09'
+                    period_label: 7 Des 2026 – 9 Des 2026
+                    total_days: 3
+                    reason: Acara keluarga di luar kota.
+                    attachment_url: null
+                    delegate_to: null
+                    current_approver:
+                      id: 6
+                      name: Manager Infrastruktur
+                      position: null
+                    progress:
+                      current_step: 1
+                      total_steps: 3
+                    histories:
+                      - id: 50
+                        status:
+                          value: SUBMITTED
+                          label: Diajukan
+                        notes: Pengajuan cuti dikirim oleh pemohon.
+                        actor:
+                          id: 9
+                          name: Staff Infrastruktur
+                        action_at: '2026-11-30T15:18:41+07:00'
+                    decided_at: null
+                    submitted_at: '2026-11-30T15:18:41+07:00'
+                    can_decide: true
+                meta:
+                  page: 1
+                  per_page: 10
+                  total: 1
+                  last_page: 1
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /leaves/{id}/decide:
+    patch:
+      tags: [Leaves]
+      summary: Putuskan pengajuan (APPROVED / REJECTED)
+      description: >
+        Hanya approver yang **sedang aktif** pada pengajuan tersebut
+        (`current_approver_id`). APPROVED pada tahap non-final memajukan
+        `current_step` ke approver berikutnya; APPROVED pada tahap akhir
+        memotong kuota cuti pemohon lalu menandai pengajuan APPROVED. REJECTED
+        wajib menyertakan `notes` minimal 5 karakter. Field `action` diterima
+        sebagai alias `status` dan nilainya otomatis di-uppercase.
+      parameters:
+        - $ref: '#/components/parameters/LeaveId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecideLeaveRequest'
+            examples:
+              approve:
+                summary: Setujui
+                value:
+                  status: APPROVED
+                  notes: Disetujui, pastikan tugas dialihkan.
+              reject:
+                summary: Tolak (notes minimal 5 karakter)
+                value:
+                  status: REJECTED
+                  notes: Beban kerja sedang tinggi.
+              alias:
+                summary: Memakai alias `action`
+                value:
+                  action: approved
+      responses:
+        '200':
+          description: Keputusan tersimpan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequestEnvelope'
+              examples:
+                diteruskan:
+                  summary: Disetujui, menunggu atasan berikutnya
+                  value:
+                    status: success
+                    message: Pengajuan disetujui dan diteruskan ke General Manager IT.
+                    data:
+                      id: 19
+                      status:
+                        value: PENDING
+                        label: Menunggu Persetujuan
+                      requester:
+                        id: 9
+                        name: Staff Infrastruktur
+                        email: staff.infra@mbahris.test
+                        position: Network Engineer
+                        placement: Information Technology › Infrastruktur & Network
+                      leave_type:
+                        id: 1
+                        name: Cuti Tahunan
+                        code: ANNUAL
+                      start_date: '2026-12-07'
+                      end_date: '2026-12-09'
+                      period_label: 7 Des 2026 – 9 Des 2026
+                      total_days: 3
+                      reason: Acara keluarga di luar kota.
+                      attachment_url: null
+                      delegate_to: null
+                      current_approver:
+                        id: 4
+                        name: General Manager IT
+                        position: null
+                      progress:
+                        current_step: 2
+                        total_steps: 3
+                      histories:
+                        - id: 51
+                          status:
+                            value: APPROVED
+                            label: Disetujui
+                          notes: null
+                          actor:
+                            id: 6
+                            name: Manager Infrastruktur
+                          action_at: '2026-11-30T15:19:00+07:00'
+                      decided_at: null
+                      submitted_at: '2026-11-30T15:18:41+07:00'
+                      can_decide: false
+                final:
+                  summary: Disetujui pada tahap akhir (kuota terpotong)
+                  value:
+                    status: success
+                    message: Pengajuan cuti disetujui.
+                    data:
+                      id: 19
+                      status:
+                        value: APPROVED
+                        label: Disetujui
+                      start_date: '2026-12-07'
+                      end_date: '2026-12-09'
+                      period_label: 7 Des 2026 – 9 Des 2026
+                      total_days: 3
+                      current_approver: null
+                      progress:
+                        current_step: 3
+                        total_steps: 3
+                      histories:
+                        - id: 53
+                          status:
+                            value: APPROVED
+                            label: Disetujui
+                          notes: null
+                          actor:
+                            id: 8
+                            name: General Manager HC
+                          action_at: '2026-11-30T15:19:00+07:00'
+                      decided_at: '2026-11-30T15:19:00+07:00'
+                      submitted_at: '2026-11-30T15:18:41+07:00'
+                      can_decide: false
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: Bukan approver aktif pada tahap ini (atau role tidak memenuhi)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                bukanApproverTahapIni:
+                  value:
+                    status: error
+                    message: Anda bukan approver yang berwenang untuk pengajuan ini pada tahap saat ini.
+                    errors: null
+                    error_code: UNAUTHORIZED_LEAVE_APPROVAL
+                role:
+                  value:
+                    status: error
+                    message: Anda tidak memiliki akses untuk aksi ini.
+                    errors: null
+                    error_code: FORBIDDEN
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Pengajuan sudah diputuskan (tidak lagi PENDING)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                status: error
+                message: Pengajuan cuti ini sudah diproses dengan status Disetujui.
+                errors: null
+                error_code: LEAVE_ALREADY_DECIDED
+        '422':
+          description: >-
+            Keputusan tidak valid, notes kurang dari 5 karakter saat REJECTED,
+            atau kuota pemohon tidak mencukupi saat approval tahap akhir
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                notes:
+                  summary: REJECTED tanpa alasan yang cukup
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      notes: [Alasan penolakan wajib diisi minimal 5 karakter.]
+                    error_code: VALIDATION_ERROR
+                status:
+                  summary: Status keputusan tidak dikenal
+                  value:
+                    status: error
+                    message: Data yang diberikan tidak valid.
+                    errors:
+                      status: ['keputusan harus salah satu dari: APPROVED, REJECTED.']
+                    error_code: VALIDATION_ERROR
+                kuota:
+                  summary: Kuota pemohon tidak mencukupi pada tahap akhir
+                  value:
+                    status: error
+                    message: 'Sisa kuota cuti Staff Infrastruktur tidak mencukupi: tersisa 1 hari, sedangkan pengajuan 3 hari.'
+                    errors: null
+                    error_code: INSUFFICIENT_LEAVE_BALANCE
+
+  /leaves/all:
+    get:
+      tags: [Leaves]
+      summary: Rekap cuti seluruh karyawan (Super Admin & Admin)
+      description: >
+        Menampilkan pengajuan cuti lintas divisi beserta `meta` pagination.
+        Hanya untuk role `super-admin` dan `admin`. Filter `year` **default ke
+        tahun berjalan** bila tidak diisi.
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+            example: Staff
+          description: Cari pada nama ATAU email pemohon.
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [PENDING, APPROVED, REJECTED, CANCELLED]
+            example: PENDING
+        - name: division
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 3
+          description: ID divisi pemohon.
+        - name: leave_type
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 1
+          description: ID jenis cuti.
+        - name: year
+          in: query
+          required: false
+          schema:
+            type: integer
+            example: 2026
+          description: Tahun `start_date`. Default tahun berjalan.
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+            example: '2026-12-01'
+          description: Batas bawah — `end_date >= from`.
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+            example: '2026-12-31'
+          description: Batas atas — `start_date <= to`.
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Rekap pengajuan seluruh karyawan + `meta` pagination
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaveRequestListEnvelope'
+              example:
+                status: success
+                message: OK
+                data:
+                  - id: 18
+                    status:
+                      value: APPROVED
+                      label: Disetujui
+                    requester:
+                      id: 32
+                      name: QA3 GM webkit
+                      email: qa3.gm.webkit@mbahris.test
+                      position: null
+                      placement: QA3 Divisi webkit
+                    leave_type:
+                      id: 1
+                      name: Cuti Tahunan
+                      code: ANNUAL
+                    start_date: '2026-12-15'
+                    end_date: '2026-12-15'
+                    period_label: 15 Des 2026 – 15 Des 2026
+                    total_days: 1
+                    reason: Keperluan keluarga.
+                    attachment_url: null
+                    delegate_to: null
+                    current_approver: null
+                    progress:
+                      current_step: 2
+                      total_steps: 2
+                    histories: []
+                    decided_at: '2026-11-27T15:53:55+07:00'
+                    submitted_at: '2026-11-27T15:53:49+07:00'
+                    can_decide: false
+                meta:
+                  page: 1
+                  per_page: 10
+                  total: 20
+                  last_page: 2
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /internal/notifications:
+    post:
+      tags: [Notifications]
+      summary: Penerima webhook notifikasi dari Laravel (internal)
+      description: >
+        Menerima notifikasi dari aplikasi Laravel
+        (`App\Services\Notification\AppNotificationService`), menyimpannya ke
+        riwayat, lalu meneruskannya ke perangkat penerima via FCM (best-effort).
+        Diamankan oleh secret internal `LARAVEL_WEBHOOK_SECRET` (BUKAN JWT
+        pengguna) dan idempotent berdasarkan `event_id` / header `Idempotency-Key`.
+        Penerusan push bersifat **opsional** (kill-switch `NOTIFICATION_PUSH_ENABLED`);
+        riwayat in-app selalu tersimpan sehingga klien dapat mengambilnya via polling.
+      security:
+        - webhookSecret: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookNotificationRequest'
+            example:
+              event_id: 'leave:9:APPROVED:1700000000'
+              event: leave.approved
+              reference:
+                type: leave_request
+                id: 9
+              recipient:
+                user_id: 22
+                nip: '1001'
+                username: '1001'
+                email: budi@x.id
+              title: Pengajuan Cuti Disetujui
+              body: Pengajuan cuti 12 Jan 2026 – 13 Jan 2026 telah disetujui penuh.
+              data:
+                leave_request_id: 9
+                status: APPROVED
+                current_step: 3
+                total_steps: 3
+                deep_link: mbahris://leave/9
+      responses:
+        '200':
+          description: Notifikasi diterima (atau duplikat diabaikan)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '503':
+          description: Endpoint belum dikonfigurasi (LARAVEL_WEBHOOK_SECRET kosong).
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: Riwayat notifikasi milik user (Bearer)
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            enum: [all, unread, read]
+        - in: query
+          name: unread
+          required: false
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Daftar notifikasi + meta pagination
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /notifications/unread-count:
+    get:
+      tags: [Notifications]
+      summary: Jumlah notifikasi belum dibaca
+      responses:
+        '200':
+          description: Jumlah notifikasi belum dibaca
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnreadCountEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Tandai semua notifikasi sudah dibaca
+      responses:
+        '200':
+          description: Jumlah notifikasi yang ditandai sudah dibaca
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /notifications/{id}/read:
+    patch:
+      tags: [Notifications]
+      summary: Tandai satu notifikasi sudah dibaca
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            example: 1
+      responses:
+        '200':
+          description: Notifikasi yang diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /device-tokens:
+    post:
+      tags: [Notifications]
+      summary: Daftarkan (atau segarkan) FCM device token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterDeviceTokenRequest'
+            example:
+              token: fcm-registration-token
+              platform: android
+      responses:
+        '200':
+          description: Device token terdaftar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceTokenEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+    delete:
+      tags: [Notifications]
+      summary: Hapus FCM device token (mis. saat logout)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterDeviceTokenRequest'
+      responses:
+        '200':
+          description: Device token dihapus
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Access token JWT (HS256) hasil `POST /auth/login` atau
+        `POST /auth/refresh`. Kirim sebagai header
+        `Authorization: Bearer <access_token>`.
+    webhookSecret:
+      type: http
+      scheme: bearer
+      description: >
+        Secret internal penerima webhook notifikasi dari Laravel
+        (`LARAVEL_WEBHOOK_SECRET`). Laravel mengirim
+        `Authorization: Bearer <LARAVEL_WEBHOOK_SECRET>` (atau header
+        `X-Webhook-Secret`) saat memanggil `POST /internal/notifications`.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+        example: 1
+      description: Nomor halaman (mulai 1).
+    PerPage:
+      name: per_page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 10
+        example: 10
+      description: Jumlah item per halaman (maksimal 100).
+    LeaveId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        example: 19
+      description: ID pengajuan cuti.
+
+  responses:
+    Unauthenticated:
+      description: Token tidak ada / tidak valid / kadaluarsa (atau kredensial salah)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            status: error
+            message: Sesi Anda tidak valid atau telah berakhir.
+            errors: null
+            error_code: UNAUTHENTICATED
+    Forbidden:
+      description: Role tidak memenuhi (RBAC) atau tidak berwenang atas resource
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            status: error
+            message: Anda tidak memiliki akses untuk aksi ini.
+            errors: null
+            error_code: FORBIDDEN
+    NotFound:
+      description: Resource tidak ditemukan
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            status: error
+            message: Data tidak ditemukan.
+            errors: null
+            error_code: NOT_FOUND
+    ValidationError:
+      description: Validasi request gagal (422) dengan pesan per-field
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            status: error
+            message: Data yang diberikan tidak valid.
+            errors:
+              email: [email wajib diisi.]
+              password: [password minimal 8 karakter.]
+            error_code: VALIDATION_ERROR
+    InternalServerError:
+      description: Kesalahan tak terduga pada server
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            status: error
+            message: Terjadi kesalahan pada server.
+            errors: null
+            error_code: INTERNAL_SERVER_ERROR
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      description: Envelope error standar (lihat `error_code` untuk kode domain).
+      required: [status, message, error_code]
+      properties:
+        status:
+          type: string
+          enum: [error]
+          example: error
+        message:
+          type: string
+          example: Data yang diberikan tidak valid.
+        errors:
+          type: object
+          nullable: true
+          description: >
+            Pesan validasi per-field (nama field mengikuti body/form request).
+            Bernilai `null` untuk error umum.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          example:
+            email: ['email wajib diisi.']
+        error_code:
+          type: string
+          description: Kode error domain (mis. `UNAUTHENTICATED`, `VALIDATION_ERROR`).
+          example: VALIDATION_ERROR
+        data:
+          nullable: true
+          description: Hanya diisi pada kasus tertentu (mis. health check 503).
+          example: null
+
+    Meta:
+      type: object
+      description: Metadata pagination (hanya pada endpoint list).
+      required: [page, per_page, total, last_page]
+      properties:
+        page:
+          type: integer
+          example: 1
+        per_page:
+          type: integer
+          example: 10
+        total:
+          type: integer
+          format: int64
+          example: 20
+        last_page:
+          type: integer
+          example: 2
+
+    MessageEnvelope:
+      type: object
+      description: Envelope sukses tanpa payload data.
+      required: [status, message]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: Logout berhasil.
+        data:
+          nullable: true
+          example: null
+
+    HealthEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: Server dan database dalam kondisi sehat.
+        data:
+          $ref: '#/components/schemas/HealthData'
+
+    HealthData:
+      type: object
+      required: [app, version, environment, server_status, go_version, database, uptime_seconds, time]
+      properties:
+        app:
+          type: string
+          example: MBA HRIS API
+        version:
+          type: string
+          example: 1.0.0
+        environment:
+          type: string
+          example: local
+        server_status:
+          type: string
+          example: up
+        go_version:
+          type: string
+          example: go1.27.4
+        database:
+          $ref: '#/components/schemas/HealthDatabase'
+        uptime_seconds:
+          type: integer
+          format: int64
+          example: 3
+        time:
+          type: string
+          format: date-time
+          example: '2026-11-30T13:52:01+07:00'
+
+    HealthDatabase:
+      type: object
+      required: [driver, status]
+      properties:
+        driver:
+          type: string
+          enum: [mysql, postgres]
+          example: mysql
+        status:
+          type: string
+          enum: [up, down]
+          example: up
+        error:
+          type: string
+          description: Pesan error bila `status` = `down`.
+          example: 'database: ping gagal dijalankan'
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          maxLength: 255
+          description: Username unik untuk login (bukan email).
+          example: staff.infra
+        password:
+          type: string
+          format: password
+          minLength: 1
+          example: rahasia123
+        device_name:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Opsional, untuk audit perangkat.
+          example: Pixel 8 - Android 15
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiJ9.refresh-token
+
+    LogoutRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+          nullable: true
+          example: eyJhbGciOiJIUzI1NiJ9.refresh-token
+
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, password]
+      properties:
+        current_password:
+          type: string
+          example: rahasia123
+        password:
+          type: string
+          minLength: 8
+          example: PasswordBaru123
+        password_confirmation:
+          type: string
+          description: Harus sama dengan `password`.
+          example: PasswordBaru123
+
+    ForgotPasswordRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          example: staff.infra@mbahris.test
+
+    ResetPasswordRequest:
+      type: object
+      required: [token, email, password]
+      properties:
+        token:
+          type: string
+          example: 9f2c1d7ab34e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8
+        email:
+          type: string
+          format: email
+          example: staff.infra@mbahris.test
+        password:
+          type: string
+          minLength: 8
+          example: PasswordBaru123
+        password_confirmation:
+          type: string
+          description: Harus sama dengan `password`.
+          example: PasswordBaru123
+
+    DivisionBrief:
+      type: object
+      required: [id, name, code]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 3
+        name:
+          type: string
+          example: Information Technology
+        code:
+          type: string
+          example: IT
+
+    SubDivisionBrief:
+      type: object
+      required: [id, division_id, name, code]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 6
+        division_id:
+          type: integer
+          format: int64
+          example: 3
+        name:
+          type: string
+          example: Infrastruktur & Network
+        code:
+          type: string
+          example: IT-INF
+
+    AuthUser:
+      type: object
+      description: Representasi user untuk klien Android (`/auth/me`, login).
+      required: [id, name, username, is_active, roles]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 9
+        name:
+          type: string
+          example: Staff Infrastruktur
+        username:
+          type: string
+          nullable: true
+          example: staff.infra
+        email:
+          type: string
+          format: email
+          nullable: true
+          example: staff.infra@mbahris.test
+        position:
+          type: string
+          nullable: true
+          example: Network Engineer
+        phone:
+          type: string
+          nullable: true
+          example: '08123456789'
+        is_active:
+          type: boolean
+          example: true
+        last_login_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-11-30T15:10:02+07:00'
+        roles:
+          type: array
+          items:
+            type: string
+          example: [staff]
+        permissions:
+          type: array
+          items:
+            type: string
+          description: >
+            Belum diresolusi (saat ini selalu berupa array kosong) dan
+            dipertahankan demi stabilitas kontrak.
+          example: []
+        division:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/DivisionBrief'
+        sub_division:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/SubDivisionBrief'
+        created_at:
+          type: string
+          format: date-time
+          example: '2026-11-27T15:49:08+07:00'
+
+    LoginEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: Login berhasil.
+        data:
+          $ref: '#/components/schemas/LoginData'
+
+    LoginData:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiJ9.access-token
+        refresh_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiJ9.refresh-token
+        token_type:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expires_in:
+          type: integer
+          description: Umur access token dalam detik.
+          example: 1800
+        user:
+          $ref: '#/components/schemas/AuthUser'
+
+    TokenData:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in]
+      properties:
+        access_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiJ9.new-access-token
+        refresh_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiJ9.new-refresh-token
+        token_type:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expires_in:
+          type: integer
+          example: 1799
+
+    RefreshEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: Token berhasil diperbarui.
+        data:
+          $ref: '#/components/schemas/TokenData'
+
+    MeEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: OK
+        data:
+          type: object
+          required: [user]
+          properties:
+            user:
+              $ref: '#/components/schemas/AuthUser'
+
+    LeaveType:
+      type: object
+      required: [id, name, code, requires_attachment, consumes_annual_quota]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        name:
+          type: string
+          example: Cuti Tahunan
+        code:
+          type: string
+          example: ANNUAL
+        category:
+          type: string
+          nullable: true
+          description: Slug kategori jenis cuti (enum PHP `LeaveTypeCategory`).
+          enum: [primary_health, family_special, civic_worship]
+          example: primary_health
+        category_label:
+          type: string
+          example: Cuti Utama & Kesehatan
+        description:
+          type: string
+          nullable: true
+          example: Cuti tahunan berbayar.
+        max_days_per_request:
+          type: integer
+          nullable: true
+          description: Batas maksimal hari per pengajuan (`null` = tanpa batas).
+          example: 12
+        requires_attachment:
+          type: boolean
+          example: false
+        consumes_annual_quota:
+          type: boolean
+          description: Bila `true`, pengajuan memotong kuota cuti tahunan (`leave_balances`).
+          example: true
+
+    LeaveTypeListEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: OK
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/LeaveType'
+
+    LeaveBalance:
+      type: object
+      required: [year, total_quota, used_quota, remaining_quota, usage_percentage]
+      properties:
+        year:
+          type: integer
+          example: 2026
+        total_quota:
+          type: integer
+          example: 12
+        used_quota:
+          type: integer
+          example: 3
+        remaining_quota:
+          type: integer
+          example: 9
+        usage_percentage:
+          type: integer
+          minimum: 0
+          maximum: 100
+          example: 25
+
+    LeaveBalanceEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: OK
+        data:
+          $ref: '#/components/schemas/LeaveBalance'
+
+    Colleague:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 10
+        name:
+          type: string
+          example: Staff Jaringan
+        position:
+          type: string
+          nullable: true
+          example: Network Engineer
+
+    ColleagueListEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: OK
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Colleague'
+
+    LeaveStatus:
+      type: object
+      description: Status sebagai nilai mesin + label tampilan (Bahasa Indonesia).
+      required: [value, label]
+      properties:
+        value:
+          type: string
+          enum: [PENDING, APPROVED, REJECTED, CANCELLED, SUBMITTED]
+          example: PENDING
+        label:
+          type: string
+          example: Menunggu Persetujuan
+
+    LeaveRequester:
+      type: object
+      required: [id, name, placement]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 9
+        name:
+          type: string
+          example: Staff Infrastruktur
+        email:
+          type: string
+          format: email
+          nullable: true
+          example: staff.infra@mbahris.test
+        position:
+          type: string
+          nullable: true
+          example: Network Engineer
+        placement:
+          type: string
+          description: Label penempatan, mis. `Information Technology › Infrastruktur & Network`.
+          example: Information Technology › Infrastruktur & Network
+
+    LeaveTypeBrief:
+      type: object
+      required: [id, name, code]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        name:
+          type: string
+          example: Cuti Tahunan
+        code:
+          type: string
+          example: ANNUAL
+
+    LeaveUserBrief:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 6
+        name:
+          type: string
+          example: Manager Infrastruktur
+        position:
+          type: string
+          nullable: true
+          example: null
+
+    LeaveProgress:
+      type: object
+      required: [current_step, total_steps]
+      properties:
+        current_step:
+          type: integer
+          minimum: 1
+          example: 1
+        total_steps:
+          type: integer
+          minimum: 1
+          example: 3
+
+    LeaveHistoryActor:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 6
+        name:
+          type: string
+          example: Manager Infrastruktur
+
+    ApprovalHistory:
+      type: object
+      required: [id, status]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 51
+        status:
+          $ref: '#/components/schemas/LeaveStatus'
+        notes:
+          type: string
+          nullable: true
+          example: Beban kerja sedang tinggi.
+        actor:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/LeaveHistoryActor'
+        action_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-11-30T15:19:00+07:00'
+
+    TeamConflict:
+      type: object
+      description: Jadwal rekan pada sub divisi/divisi yang sama yang bertabrakan.
+      required: [id, period_label, total_days, status]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 15
+        employee:
+          type: string
+          nullable: true
+          example: Staff Jaringan
+        position:
+          type: string
+          nullable: true
+          example: Network Engineer
+        leave_type:
+          type: string
+          nullable: true
+          example: Cuti Tahunan
+        period_label:
+          type: string
+          example: 7 Des 2026 – 8 Des 2026
+        total_days:
+          type: integer
+          example: 2
+        status:
+          type: string
+          example: APPROVED
+
+    LeaveReviewContext:
+      type: object
+      description: >
+        Konteks tambahan untuk atasan; hanya diisi bila pengajuan sedang menunggu
+        keputusan viewer.
+      properties:
+        requester_balance:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/LeaveBalance'
+        team_conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/TeamConflict'
+
+    LeaveRequest:
+      type: object
+      required: [id, status, start_date, end_date, total_days, progress, can_decide]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 19
+        status:
+          $ref: '#/components/schemas/LeaveStatus'
+        requester:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/LeaveRequester'
+        leave_type:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/LeaveTypeBrief'
+        start_date:
+          type: string
+          format: date
+          example: '2026-12-07'
+        end_date:
+          type: string
+          format: date
+          example: '2026-12-09'
+        period_label:
+          type: string
+          example: 7 Des 2026 – 9 Des 2026
+        total_days:
+          type: integer
+          description: Jumlah hari kerja (Sabtu & Minggu tidak dihitung).
+          example: 3
+        reason:
+          type: string
+          example: Acara keluarga di luar kota.
+        attachment_url:
+          type: string
+          nullable: true
+          description: URL absolut lampiran pada disk `public` Laravel.
+          example: http://localhost:8000/storage/leave-attachments/39d7be04.pdf
+        delegate_to:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/LeaveUserBrief'
+        current_approver:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/LeaveUserBrief'
+        progress:
+          $ref: '#/components/schemas/LeaveProgress'
+        histories:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalHistory'
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-11-30T15:19:00+07:00'
+        submitted_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-11-30T15:18:41+07:00'
+        can_decide:
+          type: boolean
+          description: >
+            `true` bila pengajuan sedang menunggu keputusan **user yang sedang
+            login** (dipakai klien untuk menampilkan tombol Setujui/Tolak).
+          example: true
+
+    LeaveDetail:
+      allOf:
+        - $ref: '#/components/schemas/LeaveRequest'
+        - type: object
+          properties:
+            review_context:
+              nullable: true
+              allOf:
+                - $ref: '#/components/schemas/LeaveReviewContext'
+
+    LeaveRequestEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: Pengajuan cuti berhasil dikirim dan menunggu persetujuan Manager Infrastruktur.
+        data:
+          $ref: '#/components/schemas/LeaveRequest'
+
+    LeaveRequestListEnvelope:
+      type: object
+      required: [status, message, data, meta]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: OK
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/LeaveRequest'
+        meta:
+          $ref: '#/components/schemas/Meta'
+
+    LeaveDetailEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: OK
+        data:
+          $ref: '#/components/schemas/LeaveDetail'
+
+    SubmitLeaveRequest:
+      type: object
+      description: Body `multipart/form-data` untuk `POST /api/v1/leaves`.
+      required: [leave_type_id, start_date, end_date, reason]
+      properties:
+        leave_type_id:
+          type: integer
+          format: int64
+          description: ID jenis cuti AKTIF.
+          example: 1
+        start_date:
+          type: string
+          format: date
+          description: Format `YYYY-MM-DD`, tidak boleh sebelum hari ini.
+          example: '2026-12-07'
+        end_date:
+          type: string
+          format: date
+          description: Format `YYYY-MM-DD`, harus >= `start_date`.
+          example: '2026-12-09'
+        reason:
+          type: string
+          minLength: 5
+          maxLength: 1000
+          example: Acara keluarga di luar kota.
+        delegate_to_user_id:
+          type: integer
+          format: int64
+          description: Opsional, ID user pengganti tugas (0/kosong = tidak ada).
+          example: 10
+        attachment:
+          type: string
+          format: binary
+          description: >
+            Opsional kecuali jenis cuti mewajibkan lampiran
+            (`requires_attachment = true`). Maksimal 2048 KB, tipe
+            pdf/jpg/jpeg/png.
+
+    DecideLeaveRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [APPROVED, REJECTED]
+          description: Case-insensitive (otomatis di-uppercase).
+          example: APPROVED
+        action:
+          type: string
+          description: Alias dari `status` (dipakai bila `status` tidak dikirim).
+          example: approved
+        notes:
+          type: string
+          maxLength: 1000
+          description: >
+            Wajib minimal 5 karakter bila `status` = `REJECTED`.
+          example: Disetujui, pastikan tugas dialihkan.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    WebhookNotificationRequest:
+      type: object
+      required: [event, title, recipient]
+      properties:
+        event_id:
+          type: string
+          description: ID event unik untuk idempotensi. Bila kosong dipakai header `Idempotency-Key`.
+          example: 'leave:9:APPROVED:1700000000'
+        event:
+          type: string
+          example: leave.approved
+        reference:
+          type: object
+          nullable: true
+          properties:
+            type:
+              type: string
+              example: leave_request
+            id:
+              type: integer
+              format: int64
+              example: 9
+        recipient:
+          type: object
+          description: Minimal salah satu dari `user_id`, `username`, atau `email` harus terisi.
+          properties:
+            user_id:
+              type: integer
+              format: int64
+              example: 22
+            nip:
+              type: string
+              nullable: true
+              example: '1001'
+            username:
+              type: string
+              nullable: true
+              example: '1001'
+            email:
+              type: string
+              nullable: true
+              example: budi@x.id
+        title:
+          type: string
+          example: Pengajuan Cuti Disetujui
+        body:
+          type: string
+          nullable: true
+          example: Pengajuan cuti 12 Jan 2026 – 13 Jan 2026 telah disetujui penuh.
+        data:
+          type: object
+          additionalProperties: true
+
+    Notification:
+      type: object
+      required: [id, event, event_id, title, read, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        event:
+          type: string
+          example: leave.approved
+        event_id:
+          type: string
+          example: 'leave:9:APPROVED:1700000000'
+        title:
+          type: string
+          example: Pengajuan Cuti Disetujui
+        body:
+          type: string
+          nullable: true
+        reference_type:
+          type: string
+          nullable: true
+          example: leave_request
+        reference_id:
+          type: integer
+          format: int64
+          nullable: true
+          example: 9
+        data:
+          type: object
+          additionalProperties: true
+        read:
+          type: boolean
+          example: false
+        read_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    NotificationEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+          example: success
+        message:
+          type: string
+          example: Notifikasi diterima dan diteruskan.
+        data:
+          $ref: '#/components/schemas/Notification'
+
+    NotificationListEnvelope:
+      type: object
+      required: [status, message, data, meta]
+      properties:
+        status:
+          type: string
+          enum: [success]
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notification'
+        meta:
+          $ref: '#/components/schemas/Meta'
+
+    UnreadCountEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            unread:
+              type: integer
+              format: int64
+              example: 3
+
+    RegisterDeviceTokenRequest:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          maxLength: 255
+          example: fcm-registration-token
+        platform:
+          type: string
+          enum: [android, ios, web]
+          default: android
+
+    DeviceToken:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        platform:
+          type: string
+          example: android
+        token:
+          type: string
+          example: fcm-registration-token
+        last_seen_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    DeviceTokenEnvelope:
+      type: object
+      required: [status, message, data]
+      properties:
+        status:
+          type: string
+          enum: [success]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/DeviceToken'
+
